@@ -1,0 +1,21 @@
+{
+  "AppName": "Windows Updates",
+  "EntryScript": "src\\Windows-Updates.ps1",
+  "Icon": "assets\\Windows-Updates.ico",
+  "Side": "Home",
+  "Description": "PowerShell/WPF tool for checking, installing, hiding and undoing Windows updates",
+  "RequireAdmin": false,
+  "Release": {
+    "Files": {
+      "Windows-Updates.ps1": "src\\Windows-Updates.ps1",
+      "New-WindowsUpdatesShortcut.ps1": "src\\New-WindowsUpdatesShortcut.ps1",
+      "Windows Updates.cmd": "release\\Windows Updates.cmd",
+      "assets\\Windows-Updates.ico": "assets\\Windows-Updates.ico",
+      "assets\\Windows-Updates.png": "assets\\Windows-Updates.png",
+      "README.md": "README.md",
+      "CHANGELOG.md": "CHANGELOG.md",
+      "LICENSE": "LICENSE"
+    },
+    "Shortcut": "New-WindowsUpdatesShortcut.ps1"
+  }
+}
