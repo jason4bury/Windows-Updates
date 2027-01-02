@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Start tests for Windows Updates. Nothing real is installed, hidden, paused, uninstalled or repaired.
 
@@ -42,8 +42,9 @@ $script:TestStep = 0
 $script:TestWait = 0
 $script:TestShots = $env:WU_TEST_SHOTS
 $script:TestReal = $env:WU_TEST_REAL -eq '1'
-function Save-TestShot([string]$Name) {
+function Save-TestShot([string]$Name, [switch]$KeepBox) {
     if (-not $script:TestShots) { return }
+    if (-not $KeepBox) { Hide-ProgressBox }
     $w = $script:Window
     $w.UpdateLayout()
     $c = $w.Content
@@ -55,12 +56,42 @@ function Save-TestShot([string]$Name) {
     Write-AppLog "TEST shot $Name"
 }
 function Test-Idle { return -not $script:Jobs.Count -and -not $script:WorkerJob }
+# While something is going: what the progress box shows (once each), and the longest gap between
+# ticks of a 50 ms timer (the window staying responsive while the admin part works).
+$script:TestSeen = @{}
+$script:TestGap = 0; $script:TestLast = $null
+$script:GapTimer = New-Object Windows.Threading.DispatcherTimer
+$script:GapTimer.Interval = [TimeSpan]::FromMilliseconds(50)
+$script:GapTimer.Add_Tick({
+    $now = Get-Date
+    if ($script:WorkerJob -and $script:TestLast) { $g = ($now - $script:TestLast).TotalMilliseconds; if ($g -gt $script:TestGap) { $script:TestGap = $g } }
+    $script:TestLast = $now
+})
+$script:GapTimer.Start()
+function Watch-TestBox {
+    $ui = $script:UI
+    $sfx = if ($env:WU_LOOK -eq 'Dark') { '-dark' } else { '' }
+    if ($script:Jobs.ContainsKey('check') -and -not $script:TestSeen.check -and $ui.PanelProgress.Visibility -eq 'Visible') {
+        $script:TestSeen.check = $true
+        Write-AppLog "TEST box during check: $($ui.PanelProgress.Visibility) moving $($ui.PgBarItem.IsIndeterminate) title '$($ui.PgTitle.Text)'"
+        if ($sfx) { $ui.BtnPgHide.RaiseEvent((New-Object Windows.RoutedEventArgs ([Windows.Controls.Primitives.ButtonBase]::ClickEvent))); Write-AppLog "TEST box hidden: $($ui.PanelProgress.Visibility) status '$($ui.TxtStatus.Text)'" }
+    }
+    $w = $script:WorkerJob
+    if ($w -and $w.Action -eq 'install' -and -not $script:TestSeen.install) {
+        $st = Read-WorkerStatus $w.Status
+        if ($st -and [int]$st.Current -eq 2 -and $st.Phase -eq 'Downloading' -and [int]$st.ItemPercent -ge 30 -and [int]$st.ItemPercent -le 80 -and $ui.PgItemPct.Text) {
+            $script:TestSeen.install = $true
+            Save-TestShot "progress$sfx" -KeepBox
+            Write-AppLog "TEST box during install: step '$($ui.PgStep.Text)' all $($ui.PgAllPanel.Visibility) pct '$($ui.PgItemPct.Text)' mb $($ui.PgPhase.Text -match ' MB of ') stop $($ui.BtnPgStop.Visibility)"
+        }
+    }
+}
 $script:TestTimer = New-Object Windows.Threading.DispatcherTimer
 $script:TestTimer.Interval = [TimeSpan]::FromMilliseconds(400)
 $script:TestTimer.Add_Tick({
     try {
         if (-not $script:Started) { return }
-        if (-not (Test-Idle)) { $script:TestWait++; if ($script:TestWait -gt 900) { Write-AppLog 'TEST timed out waiting'; $script:Window.Close() }; return }
+        if (-not (Test-Idle)) { Watch-TestBox; $script:TestWait++; if ($script:TestWait -gt 900) { Write-AppLog 'TEST timed out waiting'; $script:Window.Close() }; return }
         $script:TestWait = 0
         $ui = $script:UI
         $script:TestStep++
@@ -86,15 +117,22 @@ $script:TestTimer.Add_Tick({
             8 { Select-Tab 'Hidden' }
             9 { Save-TestShot "hidden$sfx" }
             10 { Select-Tab 'Settings' }
-            11 { Save-TestShot "settings$sfx"; if ($dark) { $script:TestStep = 99 } }
+            11 { Save-TestShot "settings$sfx" }
             12 { Select-Tab 'Updates'; foreach ($r in $script:Updates) { $r.Ticked = $r.Kind -eq 'Security' }; Update-Buttons; Write-AppLog "TEST install button '$($ui.TxtInstall.Text)'"; Invoke-Install }
-            13 { Write-AppLog "TEST after install: $($script:Updates.Count) offered, restart bar $($ui.PanelRestart.Visibility), status '$($ui.TxtStatus.Text)'"; Save-TestShot 'after-install' }
+            13 {
+                Write-AppLog "TEST after install: $($script:Updates.Count) offered, restart bar $($ui.PanelRestart.Visibility), status '$($ui.TxtStatus.Text)'"
+                Write-AppLog "TEST result box: $($ui.PanelProgress.Visibility) '$($ui.PgTitle.Text)' ok $($ui.BtnPgOk.Visibility) longest gap $([int]$script:TestGap) ms"
+                Save-TestShot "progress-done$sfx" -KeepBox
+                $ui.BtnPgOk.RaiseEvent((New-Object Windows.RoutedEventArgs ([Windows.Controls.Primitives.ButtonBase]::ClickEvent)))
+                Write-AppLog "TEST after OK: $($ui.PanelProgress.Visibility)"
+                if ($dark) { $script:TestStep = 99 } else { Save-TestShot 'after-install' }
+            }
             14 { $r = @($script:Updates | Where-Object Kind -eq 'Driver')[0]; Invoke-HideRows -Rows @($r) }
             15 { Write-AppLog "TEST after hide: $($script:Updates.Count) offered, $($script:Hidden.Count) hidden"; foreach ($r in $script:Hidden) { $r.Ticked = $true }; Invoke-HideRows -Rows @($script:Hidden | Where-Object Ticked) -Unhide }
             16 { Write-AppLog "TEST after unhide: $($script:Updates.Count) offered, $($script:Hidden.Count) hidden"; [void](Start-WorkerJob -Action 'pause' -Weeks 2 -What 'Pausing.') }
             17 { Write-AppLog "TEST after pause: '$($ui.FactPaused.Text)'"; [void](Start-WorkerJob -Action 'resume' -What 'Resuming.') }
             18 { Write-AppLog "TEST after resume: '$($ui.FactPaused.Text)'"; Invoke-Repair }
-            19 { Write-AppLog "TEST after repair: '$($ui.TxtStatus.Text)'"; $h = @($script:History | Where-Object CanUninstall)[0]; Invoke-Uninstall $h }
+            19 { Write-AppLog "TEST after repair: '$($ui.TxtStatus.Text)' box '$($ui.PgTitle.Text)' $($ui.PanelProgress.Visibility)"; Hide-ProgressBox; $h = @($script:History | Where-Object CanUninstall)[0]; Invoke-Uninstall $h }
             20 { Write-AppLog "TEST after uninstall: '$($ui.TxtStatus.Text)'"; $script:TestTimer.Stop(); Show-About -Owner $script:Window; $script:TestTimer.Start() }
             21 { Write-AppLog 'TEST done'; $script:Window.Close() }
             100 { Write-AppLog 'TEST done'; $script:Window.Close() }
@@ -154,10 +192,20 @@ if ($Real) {
     Write-Result ($L -match 'Finished: repair \(done\)') 'worker: repair finished'
     Write-Result ($L -match 'Finished: uninstall \(done\)') 'worker: uninstall finished'
     Write-Result ($L -notmatch 'Asking for admin.*\r?\n.*Windows asks') 'no admin asked for in the demo'
+    Write-Result ($L -match "TEST box during check: Visible moving True title 'Checking for updates'") 'progress box shows during Check now'
+    Write-Result ($L -match "TEST box during install: step 'Update 2 of 2' all Visible pct '\d+%' mb True stop Visible") 'progress box: update 2 of 2, its %, MB, overall bar, Stop'
+    Write-Result ($L -match "TEST result box: Visible 'Done: 2 installed, restart needed' ok Visible") 'result in the box: Done: 2 installed, restart needed'
+    Write-Result ($L -match 'TEST after OK: Collapsed') 'OK closes the box'
+    $gap = if ($L -match 'longest gap (\d+) ms') { [int]$Matches[1] } else { 99999 }
+    Write-Result ($gap -lt 1000) "window stayed responsive while installing (longest pause $gap ms)"
+    Write-Result ($L -match "TEST after repair: .* box 'Done: Windows Update repaired' Visible") 'repair result in the box'
+    Write-Result (Test-Path -LiteralPath (Join-Path $shots 'progress.png')) 'screenshot of the box (progress.png)'
     Write-Output 'Demo start, dark (screenshots)'
     $r2 = Invoke-AppRun -Look 'Dark'
     Write-Result ($r2.Log -match 'TEST done') 'finished'
     Write-Result ($r2.Log -notmatch 'Error:|TEST error') 'no errors in the log'
+    Write-Result ($r2.Log -match "TEST box hidden: Collapsed status 'Asking Windows Update") 'Hide hides the box; the bottom line carries on'
+    Write-Result ($r2.Log -match "TEST box during install: step 'Update 2 of 2'") 'progress box in the dark look'
 }
 Remove-Item -LiteralPath $hook -Force -ErrorAction SilentlyContinue
 Write-Output ''

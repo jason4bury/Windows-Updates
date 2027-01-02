@@ -6,6 +6,18 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.01] - 2027-01-02
+
+### Added
+- A progress box in the middle of the window while something is going, as well as the line at the bottom. It's in the flag's colours and follows Light or Dark.
+  - Installing: "Update 2 of 3", the update's name, whether it's downloading or installing, a percentage bar for that update (with MB done of the total while it downloads), and a bar for all of them. Stop after this one is on the box.
+  - Check now, Hide, Unhide, Pause, Resume, Uninstall and Repair show it too, with a moving bar where Windows gives no percentage, and how long it's taken.
+  - When it finishes, the box shows the result ("Done: 2 installed, restart needed", with each update's result, or why one failed). It closes with OK or Esc, and by itself after a few seconds when all went well. Hide puts the box away while the job carries on.
+
+### Changed
+- Installs use Windows Update's own progress (it reports each update's percentage and bytes), so the bars move during a download or install rather than jumping at the end. If that can't start, it installs as before, with a moving bar.
+- Results from Install, Uninstall and Repair are shown in the box instead of a separate message window.
+
 ## [1.00] - 2026-12-30
 First release.
 

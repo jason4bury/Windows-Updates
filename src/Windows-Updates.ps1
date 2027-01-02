@@ -50,7 +50,7 @@ $ErrorActionPreference = 'Stop'
 # The version lives here and in CHANGELOG.md; Build.cmd stops if they disagree.
 # Two-digit minor: 1.00, 1.01 ... 1.10. The release folder is "Windows Updates v<version>".
 $script:AppName     = 'Windows Updates'
-$script:AppVersion  = '1.00'
+$script:AppVersion  = '1.01'
 $script:Description = 'PowerShell/WPF tool for checking, installing, hiding and undoing Windows updates'
 $script:Copyright   = 'Copyright (c) 2026 Jason Rhodes'
 $script:RepoUrl     = 'https://github.com/jason4bury/Windows-Updates'
@@ -75,7 +75,11 @@ $script:UpdateMarks = '(Pause|Resume|Repair)'   # (for the log only)
 function Invoke-UpdateWorker {
     param([Parameter(Mandatory)][string]$JobPath)
     $job = Get-Content -LiteralPath $JobPath -Raw -Encoding UTF8 | ConvertFrom-Json
-    $state = [ordered]@{ State = 'running'; Step = 'Starting'; Percent = 0; Results = @(); Reboot = $false; Message = ''; Tone = 'Good' }
+    # Percent is the whole job. For install and hide, Current/Total/Title say which update it's on;
+    # for install, Phase (Downloading or Installing), ItemPercent (that update, -1 when Windows doesn't say)
+    # and BytesDone/BytesTotal (its download, when Windows says). Indeterminate: no percentage to show.
+    $state = [ordered]@{ State = 'running'; Step = 'Starting'; Percent = 0; Indeterminate = $false; Current = 0; Total = 0; Title = ''; Phase = ''
+                         ItemPercent = -1; BytesDone = 0; BytesTotal = 0; Results = @(); Reboot = $false; Message = ''; Tone = 'Good' }
     $log = {
         param([string]$Text)
         try { Add-Content -LiteralPath ([string]$job.Log) -Value ('{0}  [admin] {1}' -f (Get-Date).ToString('yyyy-MM-dd HH:mm:ss'), $Text) -Encoding UTF8 } catch { Write-Verbose 'no log' }
@@ -97,57 +101,135 @@ function Invoke-UpdateWorker {
             { $_ -in 'install', 'hide', 'unhide' } {
                 $ids = @($job.Ids | Where-Object { "$_" -match $guid })
                 if (-not $ids.Count) { throw 'No updates were named.' }
-                $titles = @{}; foreach ($t in @($job.Titles)) { if ($t.Id) { $titles[[string]$t.Id] = [string]$t.Title } }
+                $titles = @{}; $sizes = @{}
+                foreach ($t in @($job.Titles)) { if ($t.Id) { $titles[[string]$t.Id] = [string]$t.Title; $sizes[[string]$t.Id] = [double]$t.Bytes } }
                 $found = @{}
+                $state.Total = $ids.Count
+                # Download and install with Windows Update's own progress: BeginDownload and BeginInstall need
+                # callback objects (these do nothing; the progress is read from the job every moment instead).
+                $async = $false
+                if (-not $demo -and $job.Action -eq 'install') {
+                    try {
+                        if (-not ('WuProgress.Callback' -as [type])) {
+                            $cbi = 'void Invoke([MarshalAs(UnmanagedType.IUnknown)] object job, [MarshalAs(UnmanagedType.IUnknown)] object args);'
+                            Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+namespace WuProgress {
+    [ComImport, Guid("8C3F1CDD-6173-4591-AEBD-A56A53CA77C1"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)] public interface IDownloadProgressChangedCallback { $cbi }
+    [ComImport, Guid("77254866-9F5B-4C8E-B9E2-C77A8530D64B"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)] public interface IDownloadCompletedCallback { $cbi }
+    [ComImport, Guid("E01402D5-F8DA-43BA-A012-38894BD048F1"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)] public interface IInstallationProgressChangedCallback { $cbi }
+    [ComImport, Guid("45F4F6F3-D602-4F98-9A8A-3EFA152AD2D3"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)] public interface IInstallationCompletedCallback { $cbi }
+    [ComVisible(true), ClassInterface(ClassInterfaceType.None)]
+    public class Callback : IDownloadProgressChangedCallback, IDownloadCompletedCallback, IInstallationProgressChangedCallback, IInstallationCompletedCallback {
+        public void Invoke(object job, object args) { }
+    }
+}
+"@
+                        }
+                        $callback = New-Object WuProgress.Callback
+                        $async = $true
+                    } catch { & $log "No step-by-step progress (the bar moves without a percentage): $($_.Exception.Message)" }
+                }
                 if (-not $demo) {
-                    $state.Step = 'Finding the updates'; & $save
+                    $state.Step = 'Finding the updates'; $state.Indeterminate = $true; & $save
                     $session = New-Object -ComObject Microsoft.Update.Session
                     $session.ClientApplicationID = 'Windows Updates'
                     $searcher = $session.CreateUpdateSearcher()
                     $criteria = ($ids | ForEach-Object { "UpdateID='$_'" }) -join ' or '
                     foreach ($u in $searcher.Search($criteria).Updates) { $found[[string]$u.Identity.UpdateID] = $u }
                 }
+                $state.Indeterminate = $false
                 $n = 0
+                $part = 100.0 / $ids.Count
+                # This update's share of the whole: Percent = where the update before it ended, plus its own part.
+                $setItem = {
+                    param([string]$Phase, [double]$Item, [double]$Done, [double]$Total)
+                    $state.Phase = $Phase
+                    $state.ItemPercent = [int][Math]::Max(0, [Math]::Min(100, $Item))
+                    $state.BytesDone = $Done; $state.BytesTotal = $Total
+                    # Downloading is the first half of an update's share, installing the second.
+                    $half = if ($Phase -eq 'Installing') { 50 + $Item / 2 } else { $Item / 2 }
+                    $state.Percent = [int][Math]::Min(100, ($n - 1) * $part + $part * $half / 100)
+                    & $save
+                }
                 foreach ($id in $ids) {
                     if (& $stopAsked) { & $log 'Stopped when asked.'; $state.Message = 'Stopped when asked.'; break }
                     $n++
                     $title = if ($titles.ContainsKey($id)) { $titles[$id] } else { $id }
                     $r = [ordered]@{ Id = $id; Title = $title; Ok = $false; Code = 0; Text = '' }
                     $u = if ($demo) { $null } else { $found[$id] }
+                    $state.Current = $n; $state.Title = $title; $state.Phase = ''; $state.ItemPercent = -1; $state.BytesDone = 0; $state.BytesTotal = 0
                     if (-not $demo -and -not $u) { $r.Text = 'Windows Update no longer offers it.'; $results.Add($r); continue }
-                    if (-not $demo) { $title = [string]$u.Title; $r.Title = $title }
-                    $part = 100.0 / $ids.Count
+                    if (-not $demo) { $title = [string]$u.Title; $r.Title = $title; $state.Title = $title }
                     if ($job.Action -ne 'install') {
                         $state.Step = "$(if ($job.Action -eq 'hide') { 'Hiding' } else { 'Unhiding' }) $n of $($ids.Count): $title"; & $save
                         if (-not $demo) { $u.IsHidden = ($job.Action -eq 'hide') } else { Start-Sleep -Milliseconds 400 }
                         $r.Ok = $true; $r.Text = if ($job.Action -eq 'hide') { 'Hidden' } else { 'Unhidden' }
                         & $log "$($r.Text): $title"
-                        $results.Add($r); $state.Percent = [int]($n * $part); continue
+                        $results.Add($r); $state.Percent = [int]($n * $part); & $save; continue
                     }
                     # Install: download it (if it isn't already), then install it, one update at a time,
                     # so the progress and the result are known for each one.
-                    $state.Step = "Downloading $n of $($ids.Count): $title"; $state.Percent = [int](($n - 1) * $part); & $save
+                    $state.Step = "Downloading $n of $($ids.Count): $title"
+                    & $setItem 'Downloading' 0 0 ($(if ($demo) { $sizes[$id] } else { 0 }))
                     try {
                         if ($demo) {
-                            Start-Sleep -Milliseconds 900
+                            # Pretend: fetch a part of its size (as Windows often does), bit by bit.
+                            $total = [Math]::Max(8e6, $sizes[$id] * 0.35)
+                            for ($k = 1; $k -le 16; $k++) { Start-Sleep -Milliseconds 160; & $setItem 'Downloading' ($k * 100 / 16) ($total * $k / 16) $total }
                         } else {
                             $coll = New-Object -ComObject Microsoft.Update.UpdateColl
                             if (-not $u.EulaAccepted) { $u.AcceptEula() }   # as Settings > Windows Update does
                             [void]$coll.Add($u)
                             if (-not $u.IsDownloaded) {
                                 $d = $session.CreateUpdateDownloader(); $d.Updates = $coll
-                                $dr = $d.Download()
+                                $dr = $null; $dj = $null
+                                if ($async) {
+                                    try {
+                                        $dj = $d.BeginDownload($callback, $callback, $null)
+                                        while (-not $dj.IsCompleted) {
+                                            $p = $dj.GetProgress()
+                                            & $setItem 'Downloading' ([double]$p.PercentComplete) ([double]$p.TotalBytesDownloaded) ([double]$p.TotalBytesToDownload)
+                                            Start-Sleep -Milliseconds 400
+                                        }
+                                        $dr = $d.EndDownload($dj)
+                                    } catch {
+                                        if ($dj) { throw }
+                                        # It wouldn't start this way: the plain way, with a bar that just moves.
+                                        & $log "Downloading without a percentage: $($_.Exception.Message)"
+                                        $async = $false
+                                    }
+                                }
+                                if (-not $dr) { $state.ItemPercent = -1; & $save; $dr = $d.Download() }
                                 if ($dr.ResultCode -notin 2, 3 -and -not $u.IsDownloaded) { $r.Code = [int]$dr.HResult; throw "download failed (result $($dr.ResultCode))" }
                             }
                         }
-                        $state.Step = "Installing $n of $($ids.Count): $title"; $state.Percent = [int](($n - 0.5) * $part); & $save
+                        $state.Step = "Installing $n of $($ids.Count): $title"
+                        & $setItem 'Installing' 0 $state.BytesTotal $state.BytesTotal
                         if ($demo) {
-                            Start-Sleep -Milliseconds 1100
+                            for ($k = 1; $k -le 10; $k++) { Start-Sleep -Milliseconds 130; & $setItem 'Installing' ($k * 10) $state.BytesTotal $state.BytesTotal }
                             $r.Ok = $true; $r.Text = 'Installed'; $state.Reboot = $true
                         } else {
                             $inst = $session.CreateUpdateInstaller(); $inst.Updates = $coll
                             $inst.AllowSourcePrompts = $false
-                            $ir = $inst.Install()
+                            $ir = $null; $ij = $null
+                            if ($async) {
+                                try {
+                                    $ij = $inst.BeginInstall($callback, $callback, $null)
+                                    while (-not $ij.IsCompleted) {
+                                        $p = $ij.GetProgress()
+                                        & $setItem 'Installing' ([double]$p.CurrentUpdatePercentComplete) $state.BytesTotal $state.BytesTotal
+                                        Start-Sleep -Milliseconds 400
+                                    }
+                                    $ir = $inst.EndInstall($ij)
+                                } catch {
+                                    if ($ij) { throw }
+                                    & $log "Installing without a percentage: $($_.Exception.Message)"
+                                    $async = $false
+                                }
+                            }
+                            if (-not $ir) { $state.ItemPercent = -1; & $save; $ir = $inst.Install() }
                             $ur = $ir.GetUpdateResult(0)
                             $r.Code = [int]$ur.HResult
                             $r.Ok = $ur.ResultCode -in 2, 3
@@ -168,7 +250,7 @@ function Invoke-UpdateWorker {
                 if ($weeks -lt 1 -or $weeks -gt 5) { throw 'Pause is 1 to 5 weeks.' }
                 $start = (Get-Date).ToUniversalTime(); $end = $start.AddDays(7 * $weeks)
                 $fmt = 'yyyy-MM-ddTHH:mm:ssZ'
-                $state.Step = "Pausing updates for $weeks week$(if ($weeks -gt 1) { 's' })"; & $save
+                $state.Step = "Pausing updates for $weeks week$(if ($weeks -gt 1) { 's' })"; $state.Indeterminate = $true; & $save
                 # The same values Settings > Windows Update > Pause updates writes.
                 $key = 'HKLM:\SOFTWARE\Microsoft\WindowsUpdate\UX\Settings'
                 $values = [ordered]@{
@@ -185,7 +267,7 @@ function Invoke-UpdateWorker {
                 $results.Add([ordered]@{ Id = ''; Title = 'Pause'; Ok = $true; Code = 0; Text = $state.Message })
             }
             'resume' {
-                $state.Step = 'Resuming updates'; & $save
+                $state.Step = 'Resuming updates'; $state.Indeterminate = $true; & $save
                 $key = 'HKLM:\SOFTWARE\Microsoft\WindowsUpdate\UX\Settings'
                 if (-not $demo -and (Test-Path -LiteralPath $key)) {
                     foreach ($k in 'PauseUpdatesStartTime', 'PauseUpdatesExpiryTime', 'PauseFeatureUpdatesStartTime', 'PauseFeatureUpdatesEndTime', 'PauseQualityUpdatesStartTime', 'PauseQualityUpdatesEndTime') {
@@ -199,7 +281,7 @@ function Invoke-UpdateWorker {
             'uninstall' {
                 $kb = [string]$job.Kb
                 if ($kb -notmatch '^\d{4,8}$') { throw "That isn't a KB number: $kb" }
-                $state.Step = "Uninstalling KB$kb (Windows' own update remover)"; & $save
+                $state.Step = "Uninstalling KB$kb (Windows' own update remover)"; $state.Indeterminate = $true; & $save
                 $code = 0
                 if ($demo) { Start-Sleep -Milliseconds 1500 }
                 else {
@@ -234,7 +316,7 @@ function Invoke-UpdateWorker {
                 $stamp = (Get-Date).ToString('yyyyMMdd-HHmmss')
                 $folders = @((Join-Path $env:SystemRoot 'SoftwareDistribution'), (Join-Path $env:SystemRoot 'System32\catroot2'))
                 $notes = New-Object System.Collections.Generic.List[string]
-                $state.Step = 'Stopping Windows Update, BITS and Cryptographic Services'; $state.Percent = 10; & $save
+                $state.Step = 'Stopping Windows Update, BITS and Cryptographic Services'; $state.Percent = 10; $state.Current = 1; $state.Total = 3; & $save
                 if (-not $demo) {
                     for ($try = 1; $try -le 3; $try++) {
                         foreach ($s in $services) { try { Stop-Service -Name $s -Force -ErrorAction Stop } catch { & $log "Couldn't stop ${s}: $($_.Exception.Message)" } }
@@ -244,14 +326,14 @@ function Invoke-UpdateWorker {
                 } else { Start-Sleep -Milliseconds 800 }
                 $state.Percent = 40
                 foreach ($f in $folders) {
-                    $state.Step = "Renaming $f"; & $save
+                    $state.Step = "Renaming $f"; $state.Current = 2; & $save
                     $new = "$f.old-$stamp"
                     if ($demo) { Start-Sleep -Milliseconds 500; $notes.Add("Renamed $f to $(Split-Path -Leaf $new)."); continue }
                     if (-not (Test-Path -LiteralPath $f)) { $notes.Add("$f wasn't there (Windows makes it again)."); continue }
                     try { Rename-Item -LiteralPath $f -NewName (Split-Path -Leaf $new) -ErrorAction Stop; $notes.Add("Renamed $f to $(Split-Path -Leaf $new).") }
                     catch { $notes.Add("Couldn't rename $f ($($_.Exception.Message))."); $state.Tone = 'Warn' }
                 }
-                $state.Step = 'Starting the services again'; $state.Percent = 80; & $save
+                $state.Step = 'Starting the services again'; $state.Percent = 80; $state.Current = 3; & $save
                 if (-not $demo) {
                     foreach ($s in 'cryptsvc', 'bits', 'wuauserv') { try { Start-Service -Name $s -ErrorAction Stop } catch { $notes.Add("Couldn't start ${s}: $($_.Exception.Message)"); $state.Tone = 'Warn' } }
                 } else { Start-Sleep -Milliseconds 600 }
@@ -568,11 +650,13 @@ function Get-Mix([string]$A, [string]$B, [double]$Part) {
 $script:Palette = if ($script:Dark) {
     @{ Page = '#0F141C'; Card = '#171E29'; Line = '#2A3444'; ScrollThumb = '#2E3A4C'; Ink = '#EEF2F7'; Soft = '#AEB8C6'; AccentInk = '#FFFFFF'
        Field = '#0C1118'; Good = '#8FD14F'; Warn = '#FFC83D'; Bad = '#FF7A59'; Ring = '#7D8899'; Accent = '#4CC2FF'; Fill = '#0078D4'; Bar = '#00A4EF'
-       Select = (Get-Mix '#0078D4' '#0F141C' 0.40); Hover = (Get-Mix '#0078D4' '#0F141C' 0.16); Banner = (Get-Mix $script:FlagYellow '#171E29' 0.16) }
+       Select = (Get-Mix '#0078D4' '#0F141C' 0.40); Hover = (Get-Mix '#0078D4' '#0F141C' 0.16); Banner = (Get-Mix $script:FlagYellow '#171E29' 0.16)
+       Scrim = '#B30A0E14'; Shadow1 = '#26000000'; Shadow2 = '#40000000'; Shadow3 = '#59000000' }
 } else {
     @{ Page = '#F1F4F8'; Card = '#FFFFFF'; Line = '#D5DDE8'; ScrollThumb = '#7F8796'; Ink = '#101823'; Soft = '#4A5566'; AccentInk = '#FFFFFF'
        Field = '#FFFFFF'; Good = '#2F7D0A'; Warn = '#8A5A00'; Bad = '#C2361A'; Ring = '#8A93A3'; Accent = '#0067B8'; Fill = '#0067B8'; Bar = '#0078D4'
-       Select = (Get-Mix '#00A4EF' '#FFFFFF' 0.22); Hover = (Get-Mix '#00A4EF' '#FFFFFF' 0.09); Banner = (Get-Mix $script:FlagYellow '#FFFFFF' 0.20) }
+       Select = (Get-Mix '#00A4EF' '#FFFFFF' 0.22); Hover = (Get-Mix '#00A4EF' '#FFFFFF' 0.09); Banner = (Get-Mix $script:FlagYellow '#FFFFFF' 0.20)
+       Scrim = '#A6E4EAF1'; Shadow1 = '#0C0B2A4A'; Shadow2 = '#140B2A4A'; Shadow3 = '#1F0B2A4A' }
 }
 foreach ($k in @{ Blue = $script:FlagBlue; Red = $script:FlagRed; Green = $script:FlagGreen; Yellow = $script:FlagYellow; Header = $script:HeaderBlue }.GetEnumerator()) { $script:Palette[$k.Key] = $k.Value }
 $script:BrushConv = New-Object Windows.Media.BrushConverter
@@ -993,9 +1077,14 @@ Start it with -Demo (from the folder: powershell -File Windows-Updates.ps1 -Demo
 ## Install
 1. Click Install (it says how many are ticked).
 2. Windows asks for admin.
-3. Each update is downloaded (unless it already is), then installed, one at a time. The bottom bar shows which one and how far through.
-4. Stop after this one stops once the update it's on is finished (an update is never stopped half-way).
-5. Afterwards it says how each one went, checks again and refreshes the history.
+3. Each update is downloaded (unless it already is), then installed, one at a time.
+4. The progress box in the middle of the window shows which one (Update 2 of 3), its name, whether it's downloading or installing, how far through it is (with MB done of the total while it downloads) and how far through them all. The line at the bottom says the same.
+5. Stop after this one (on the box, and at the bottom) stops once the update it's on is finished (an update is never stopped half-way).
+6. Afterwards the box says how each one went (Done: 2 installed, restart needed), and why any failed. OK or Esc closes it. It checks again and refreshes the history.
+## The progress box
+- It shows while Check now, Install, Hide, Unhide, Pause, Resume, Uninstall or Repair is going. Where Windows gives no percentage, the bar moves and it shows how long it's taken.
+- Hide (or Esc) puts it away: the job carries on, and the line at the bottom keeps saying how it's going. Closing the window doesn't stop an install either.
+- The result stays until you click OK. When all went well, it goes by itself after a few seconds.
 ## Hide
 Hide on a row (or Hide ticked) stops Windows from offering that update. It moves to the Hidden tab. Asks Windows for admin.
 ## Finding things
@@ -1043,6 +1132,7 @@ Untick it to check only when you click Check now.
 - Check now: asks Windows Update what it has for this PC (F5).
 - Help: this Help (F1). About: the version, where things are kept, and Close.
 - The tabs: Updates (blue), Hidden (yellow), History (green), Settings (red).
+- The progress box: Hide, Stop after this one, and OK on the result.
 - Updates: Install, Stop after this one, Tick all, Untick all, Hide ticked, Hide on a row, and the KB links.
 - Hidden: Unhide ticked, Unhide on a row.
 - History: Refresh, Uninstall on a row, Leave out virus definition updates, Show.
@@ -1050,7 +1140,7 @@ Untick it to check only when you click Check now.
 - Settings: Pause, Resume, Repair Windows Update, Open Windows Update in Settings, the look and Check when it opens.
 - The restart bar: Restart now (asks first) and Later.
 ## Keyboard
-- F1: this Help. F5: Check now.
+- F1: this Help. F5: Check now. Esc: hide the progress box, or close its result (Enter too).
 - Ctrl+1, 2, 3, 4: the tabs.
 - Ctrl+F: the Find box on the tab you're on. Esc in a box: clear it.
 - Space in the list: tick or untick the selected rows.
@@ -1450,6 +1540,60 @@ HIDDENROW
       </ScrollViewer>
     </Grid>
 
+    <!-- The progress box: over the tabs and lists while something is going, then the result. The shadow
+         is drawn (three see-through rounded layers), not an effect, so nothing is blurred on every frame. -->
+    <Grid x:Name="PanelProgress" Grid.Row="2" Grid.RowSpan="3" Background="{Scrim}" Visibility="Collapsed">
+      <Grid HorizontalAlignment="Center" VerticalAlignment="Center" Width="600" Margin="24">
+        <Border CornerRadius="18" Background="{Shadow1}" Margin="-9,-6,-9,-15"/>
+        <Border CornerRadius="15" Background="{Shadow2}" Margin="-5,-3,-5,-9"/>
+        <Border CornerRadius="13" Background="{Shadow3}" Margin="-2,-1,-2,-4"/>
+        <Border Background="{Card}" BorderBrush="{Line}" BorderThickness="1" CornerRadius="12" Padding="24,20,24,18">
+          <StackPanel>
+            <DockPanel>
+              <Button x:Name="BtnPgHide" DockPanel.Dock="Right" Style="{StaticResource Small}" Margin="12,0,0,0" VerticalAlignment="Top" Content="Hide" ToolTip="Hide this box: the line at the bottom keeps saying how it's going"/>
+              <Border x:Name="PgBadge" Width="40" Height="40" CornerRadius="20" Background="{Blue}" Margin="0,0,14,0" VerticalAlignment="Center">
+                <TextBlock x:Name="PgGlyph" Text="&#xE895;" FontFamily="Segoe MDL2 Assets" FontSize="18" Foreground="#FFFFFF" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+              </Border>
+              <StackPanel VerticalAlignment="Center">
+                <TextBlock x:Name="PgTitle" FontSize="19" FontWeight="SemiBold" TextWrapping="Wrap"/>
+                <TextBlock x:Name="PgStep" Foreground="{Soft}" FontSize="13.5" Margin="0,2,0,0" TextWrapping="Wrap"/>
+              </StackPanel>
+            </DockPanel>
+            <Grid Height="4" Margin="0,16,0,14">
+              <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition/><ColumnDefinition/><ColumnDefinition/></Grid.ColumnDefinitions>
+              <Border Background="{Red}" CornerRadius="2" Margin="0,0,3,0"/><Border Grid.Column="1" Background="{Green}" CornerRadius="2" Margin="0,0,3,0"/>
+              <Border Grid.Column="2" Background="{Blue}" CornerRadius="2" Margin="0,0,3,0"/><Border Grid.Column="3" Background="{Yellow}" CornerRadius="2"/>
+            </Grid>
+            <StackPanel x:Name="PgBusy">
+              <TextBlock x:Name="PgName" FontWeight="SemiBold" TextWrapping="Wrap" MaxHeight="42" TextTrimming="CharacterEllipsis" LineHeight="20"/>
+              <DockPanel Margin="0,8,0,6">
+                <TextBlock x:Name="PgItemPct" DockPanel.Dock="Right" FontWeight="SemiBold" Foreground="{Accent}" Margin="12,0,0,0"/>
+                <TextBlock x:Name="PgPhase" Foreground="{Soft}" FontSize="13" TextTrimming="CharacterEllipsis"/>
+              </DockPanel>
+              <ProgressBar x:Name="PgBarItem" Height="10" Foreground="{Blue}"/>
+              <StackPanel x:Name="PgAllPanel" Margin="0,16,0,0">
+                <DockPanel Margin="0,0,0,6">
+                  <TextBlock x:Name="PgAllPct" DockPanel.Dock="Right" FontWeight="SemiBold" Foreground="{Good}" Margin="12,0,0,0"/>
+                  <TextBlock x:Name="PgAllText" Foreground="{Soft}" FontSize="13"/>
+                </DockPanel>
+                <ProgressBar x:Name="PgBarAll" Height="7" Foreground="{Green}"/>
+              </StackPanel>
+              <TextBlock x:Name="PgNote" Style="{StaticResource Note}" Margin="0,14,0,0" TextWrapping="Wrap"/>
+            </StackPanel>
+            <StackPanel x:Name="PgDone" Visibility="Collapsed">
+              <ScrollViewer MaxHeight="260" VerticalScrollBarVisibility="Auto">
+                <TextBlock x:Name="PgResult" TextWrapping="Wrap" LineHeight="21"/>
+              </ScrollViewer>
+            </StackPanel>
+            <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,16,0,0">
+              <Button x:Name="BtnPgStop" Content="Stop after this one" Margin="0" Visibility="Collapsed" ToolTip="Stop once the update it's on has finished (an update is never stopped half-way)"/>
+              <Button x:Name="BtnPgOk" Style="{StaticResource Accent}" Content="OK" MinWidth="84" Margin="0" Visibility="Collapsed"/>
+            </StackPanel>
+          </StackPanel>
+        </Border>
+      </Grid>
+    </Grid>
+
     <!-- Status bar -->
     <Border Grid.Row="5" Background="{Card}" BorderBrush="{Line}" BorderThickness="0,1,0,0" Padding="18,8">
       <DockPanel>
@@ -1639,6 +1783,9 @@ function Start-BgJob {
 }
 
 function Watch-BgJobs {
+    if ($script:Jobs.ContainsKey('check') -and $script:Box -and $script:Box.Kind -eq 'check' -and $script:Box.Mode -eq 'busy') {
+        $script:UI.PgPhase.Text = "Waiting for Windows Update  $script:Dot  $(Get-Elapsed $script:Box.Started)"
+    }
     foreach ($name in @($script:Jobs.Keys)) {
         $j = $script:Jobs[$name]
         if (-not $j.Handle.IsCompleted) { continue }
@@ -1668,12 +1815,160 @@ function Show-Busy {
     $ui.BtnHistory.IsEnabled = -not $script:Jobs.ContainsKey('history')
 }
 
+# ---------------------------------------------------------------------------
+#  The progress box: in the middle of the window while something is going
+#  (the line at the bottom says it too), then the result until OK.
+# ---------------------------------------------------------------------------
+$script:BoxKinds = @{
+    check     = @{ Glyph = 0xE895; Colour = 'Blue' }     # the two arrows
+    install   = @{ Glyph = 0xE896; Colour = 'Blue' }     # download
+    hide      = @{ Glyph = 0xED1A; Colour = 'Yellow' }   # crossed-out eye
+    unhide    = @{ Glyph = 0xE7B3; Colour = 'Yellow' }   # eye
+    pause     = @{ Glyph = 0xE769; Colour = 'Yellow' }
+    resume    = @{ Glyph = 0xE768; Colour = 'Green' }
+    uninstall = @{ Glyph = 0xE74D; Colour = 'Red' }      # bin
+    repair    = @{ Glyph = 0xE90F; Colour = 'Red' }      # spanner
+    Good      = @{ Glyph = 0xE73E; Colour = 'Green' }    # tick
+    Warn      = @{ Glyph = 0xE7BA; Colour = 'Yellow' }   # warning
+    Bad       = @{ Glyph = 0xE711; Colour = 'Red' }      # cross
+}
+$script:BoxNotes = @{
+    check     = 'This can take a minute or two. You can hide this box and carry on.'
+    install   = "Each update is downloaded (unless it already is), then installed, one at a time. You can hide this box and carry on; closing the window doesn't stop it."
+    hide      = "Windows won't offer hidden updates until you unhide them."
+    unhide    = 'Windows offers them again from the next check.'
+    pause     = 'The same pause as Settings > Windows Update > Pause updates.'
+    resume    = 'Windows Update carries on as before.'
+    uninstall = "Windows' own update remover may ask once more before it removes it."
+    repair    = 'Nothing is deleted: the two folders are renamed, with the date on their names.'
+}
+$script:Box = $null
+
+function Set-BoxBadge([string]$Kind) {
+    $k = $script:BoxKinds[$Kind]
+    $ui = $script:UI
+    $ui.PgBadge.Background = Get-Brush $k.Colour
+    $ui.PgGlyph.Text = [string][char]$k.Glyph
+    # White on blue, green and red; dark on the flag's yellow, which white doesn't show up on.
+    $ui.PgGlyph.Foreground = $script:BrushConv.ConvertFromString($(if ($k.Colour -eq 'Yellow') { '#1B1F24' } else { '#FFFFFF' }))
+}
+
+function Get-Elapsed([datetime]$Since) {
+    $t = (Get-Date) - $Since
+    return '{0}:{1:00}' -f [int][Math]::Floor($t.TotalMinutes), $t.Seconds
+}
+
+function Open-ProgressBox {
+    <# Shows the box for a new job (check, install, hide, unhide, pause, resume, uninstall or repair). #>
+    param([Parameter(Mandatory)][string]$Kind, [Parameter(Mandatory)][string]$Title, [string]$Step = '', [string]$Name = '', [switch]$Stoppable)
+    $ui = $script:UI
+    if (-not $ui) { return }
+    if ($script:BoxTimer) { $script:BoxTimer.Stop() }
+    $script:Box = @{ Kind = $Kind; Mode = 'busy'; Started = Get-Date }
+    Set-BoxBadge $Kind
+    $ui.PgTitle.Text = $Title
+    $ui.PgStep.Text = $Step; $ui.PgStep.Visibility = if ($Step) { 'Visible' } else { 'Collapsed' }
+    $ui.PgName.Text = $Name; $ui.PgName.Visibility = if ($Name) { 'Visible' } else { 'Collapsed' }
+    $ui.PgPhase.Text = ''; $ui.PgItemPct.Text = ''
+    $ui.PgBarItem.Value = 0; $ui.PgBarItem.IsIndeterminate = $true
+    $ui.PgAllPanel.Visibility = 'Collapsed'; $ui.PgBarAll.Value = 0
+    $ui.PgNote.Text = [string]$script:BoxNotes[$Kind]
+    $ui.PgBusy.Visibility = 'Visible'; $ui.PgDone.Visibility = 'Collapsed'
+    $ui.BtnPgStop.Visibility = if ($Stoppable) { 'Visible' } else { 'Collapsed' }
+    $ui.BtnPgStop.IsEnabled = $true; $ui.BtnPgStop.Content = 'Stop after this one'
+    $ui.BtnPgOk.Visibility = 'Collapsed'; $ui.BtnPgHide.Visibility = 'Visible'
+    $ui.PanelProgress.Visibility = 'Visible'
+}
+
+function Update-ProgressBox {
+    <# From the admin part's status file while it works (or, with no status, just the clock). #>
+    param($St, [string]$Action)
+    $b = $script:Box
+    if (-not $b -or $b.Mode -ne 'busy') { return }
+    $ui = $script:UI
+    $clock = Get-Elapsed $b.Started
+    if (-not $St) { $ui.PgPhase.Text = "Working $script:Dot $clock"; return }
+    $cur = [int]$St.Current; $total = [int]$St.Total; $all = [int]$St.Percent
+    if ($Action -in 'install', 'hide', 'unhide' -and $cur -gt 0 -and $total -gt 0) {
+        $ui.PgStep.Text = "Update $cur of $total"; $ui.PgStep.Visibility = 'Visible'
+        $ui.PgName.Text = [string]$St.Title; $ui.PgName.Visibility = 'Visible'
+        if ($Action -eq 'install') {
+            $item = [int]$St.ItemPercent
+            $phase = if ($St.Phase) { [string]$St.Phase } else { 'Starting' }
+            if ($St.Phase -eq 'Downloading' -and [double]$St.BytesTotal -gt 0) { $phase += "  $script:Dot  $([WinUpd.Text]::Size([double]$St.BytesDone)) of $([WinUpd.Text]::Size([double]$St.BytesTotal))" }
+            if ($item -ge 0) { $ui.PgBarItem.IsIndeterminate = $false; $ui.PgBarItem.Value = $item; $ui.PgItemPct.Text = "$item%" }
+            else { $ui.PgBarItem.IsIndeterminate = $true; $ui.PgItemPct.Text = ''; $phase += "  $script:Dot  $clock" }
+            $ui.PgPhase.Text = $phase
+            if ($total -gt 1) {
+                $ui.PgAllPanel.Visibility = 'Visible'
+                $ui.PgBarAll.Value = $all; $ui.PgAllPct.Text = "$all%"
+                $ui.PgAllText.Text = "All $total updates  $script:Dot  $clock"
+            } else { $ui.PgAllPanel.Visibility = 'Collapsed' }
+        } else {
+            $ui.PgPhase.Text = "$(if ($Action -eq 'hide') { 'Hiding' } else { 'Unhiding' })  $script:Dot  $clock"
+            $ui.PgBarItem.IsIndeterminate = $false; $ui.PgBarItem.Value = $all; $ui.PgItemPct.Text = "$all%"
+        }
+        return
+    }
+    # Pause, resume, uninstall, repair, and finding the updates before an install.
+    $ui.PgName.Text = [string]$St.Step; $ui.PgName.Visibility = if ($St.Step) { 'Visible' } else { 'Collapsed' }
+    if ($Action -eq 'repair' -and $cur -gt 0) { $ui.PgStep.Text = "Step $cur of 3"; $ui.PgStep.Visibility = 'Visible' }
+    if ($St.Indeterminate) { $ui.PgBarItem.IsIndeterminate = $true; $ui.PgItemPct.Text = '' }
+    else { $ui.PgBarItem.IsIndeterminate = $false; $ui.PgBarItem.Value = $all; $ui.PgItemPct.Text = "$all%" }
+    $ui.PgPhase.Text = "Working  $script:Dot  $clock"
+}
+
+function Close-ProgressBox {
+    <# The result, in the box, until OK (a good result goes by itself after -Seconds). #>
+    param([Parameter(Mandatory)][string]$Title, [string]$Text = '', [ValidateSet('Good', 'Warn', 'Bad')][string]$Tone = 'Good', [int]$Seconds = 8)
+    $ui = $script:UI
+    if (-not $ui) { return }
+    $took = if ($script:Box -and $script:Box.Started) { Get-Elapsed $script:Box.Started } else { '' }
+    $script:Box = @{ Kind = $Tone; Mode = 'done'; Started = Get-Date }
+    Set-BoxBadge $Tone
+    $ui.PgTitle.Text = $Title
+    $ui.PgStep.Text = if ($took) { "Finished at $((Get-Date).ToString('HH:mm')), after $took" } else { '' }
+    $ui.PgStep.Visibility = if ($took) { 'Visible' } else { 'Collapsed' }
+    $ui.PgResult.Text = $Text
+    $ui.PgBusy.Visibility = 'Collapsed'; $ui.PgDone.Visibility = if ($Text) { 'Visible' } else { 'Collapsed' }
+    $ui.PgBarItem.IsIndeterminate = $false
+    $ui.BtnPgStop.Visibility = 'Collapsed'; $ui.BtnPgHide.Visibility = 'Collapsed'; $ui.BtnPgOk.Visibility = 'Visible'
+    $ui.PanelProgress.Visibility = 'Visible'
+    if ($script:BoxTimer) {
+        $script:BoxTimer.Stop()
+        if ($Tone -eq 'Good' -and $Seconds -gt 0) { $script:BoxTimer.Interval = [TimeSpan]::FromSeconds($Seconds); $script:BoxTimer.Start() }
+    }
+    [void]$ui.BtnPgOk.Focus()
+}
+
+function Hide-ProgressBox {
+    <# OK, Esc or Hide. While something is going it carries on, and the line at the bottom says how. #>
+    if ($script:BoxTimer) { $script:BoxTimer.Stop() }
+    $script:UI.PanelProgress.Visibility = 'Collapsed'
+    if ($script:Box -and $script:Box.Mode -eq 'done') { $script:Box = $null }
+}
+
+function Request-WorkerStop {
+    <# Stop after this one: the admin part finishes the update it's on, then stops. #>
+    $w = $script:WorkerJob
+    if (-not $w) { return }
+    try {
+        [IO.File]::WriteAllText($w.Cancel, 'stop')
+        $script:UI.BtnStop.IsEnabled = $false
+        $script:UI.BtnPgStop.IsEnabled = $false; $script:UI.BtnPgStop.Content = 'Stopping after this one...'
+        Set-Status 'Stopping after the update it''s on...' 'Warn'
+    } catch { Write-AppLog "Couldn't ask it to stop: $($_.Exception.Message)" }
+}
+
 function Start-Check {
+    <# -Quiet (the check after an install, hide or repair): no box, so the result stays in view. #>
+    param([switch]$Quiet)
     if ($script:Jobs.ContainsKey('check') -or $script:WorkerJob) { return }
     if (Start-BgJob -Name 'check' -Script $script:CheckScript) {
         Set-Status 'Asking Windows Update what it has for this PC... (this can take a minute or two)'
         $ui = $script:UI
         $ui.TxtUpdatesSum.Text = 'Checking...'
+        if (-not $Quiet) { Open-ProgressBox -Kind 'check' -Title 'Checking for updates' -Name 'Asking Windows Update what it has for this PC' }
         if (-not $script:Checked) { Update-Lists }
     }
 }
@@ -1774,6 +2069,9 @@ function Complete-Check {
         Write-AppLog "Check now failed: $($Out.Error) $(if ($code) { [WinUpd.Text]::Hex($code) })"
         Set-Status "Couldn't check: $script:CheckError" 'Bad'
         Update-Lists
+        if ($script:Box -and $script:Box.Kind -eq 'check' -and $script:Box.Mode -eq 'busy') {
+            Close-ProgressBox -Title "Couldn't check for updates" -Tone 'Bad' -Text "$script:CheckError`n`nClick Check now to try again. If it keeps failing, Repair Windows Update (Settings tab) often fixes it."
+        }
         return
     }
     $script:CheckError = ''
@@ -1791,6 +2089,10 @@ function Complete-Check {
     Set-Status $(if ($n) { "Windows Update has $(Get-Plural $n 'update' 'updates') for this PC$(if ($script:Hidden.Count) { " (and $($script:Hidden.Count) hidden)" })." } else { "You're up to date: Windows Update has nothing new for this PC." }) 'Good'
     Update-Header
     Update-Lists
+    if ($script:Box -and $script:Box.Kind -eq 'check' -and $script:Box.Mode -eq 'busy') {
+        if ($n) { Close-ProgressBox -Title "Found $(Get-Plural $n 'update' 'updates')" -Text "$($script:UI.TxtUpdatesSum.Text)`n`nTick the ones you want and click Install." -Seconds 5 }
+        else { Close-ProgressBox -Title "You're up to date" -Text 'Windows Update has nothing new for this PC.' -Seconds 5 }
+    }
 }
 
 function Complete-History {
@@ -1948,7 +2250,7 @@ function Start-WorkerJob {
     $statusPath = Join-Path $script:JobsDir "status-$stamp.json"
     $cancelPath = Join-Path $script:JobsDir "stop-$stamp.txt"
     $job = [ordered]@{
-        Action = $Action; Ids = @($Rows | ForEach-Object { $_.Id }); Titles = @($Rows | ForEach-Object { [pscustomobject]@{ Id = $_.Id; Title = $_.Title } })
+        Action = $Action; Ids = @($Rows | ForEach-Object { $_.Id }); Titles = @($Rows | ForEach-Object { [pscustomobject]@{ Id = $_.Id; Title = $_.Title; Bytes = $_.Bytes } })
         Weeks = $Weeks; Kb = $Kb; Status = $statusPath; Cancel = $cancelPath; Log = $script:LogPath; Demo = $script:DemoMode
     }
     [IO.File]::WriteAllText($jobPath, (ConvertTo-Json -InputObject ([pscustomobject]$job) -Depth 5), (New-Object Text.UTF8Encoding($false)))
@@ -1958,6 +2260,9 @@ function Start-WorkerJob {
     $elevate = -not $script:DemoMode -and -not (Test-Admin)
     Write-AppLog "Asking for admin: $Action$(if ($Rows.Count) { " - $(@($Rows | ForEach-Object { $_.Title }) -join '; ')" })$(if ($Weeks) { " - $Weeks weeks" })$(if ($Kb) { " - KB$Kb" })"
     Set-Status "$What Windows asks for admin first..."
+    Open-ProgressBox -Kind $Action -Title $What.TrimEnd('.') -Name $(if ($elevate) { 'Windows asks for admin first...' } else { 'Starting...' }) -Stoppable:($Action -eq 'install' -and $Rows.Count -gt 1)
+    # Draw the box now: Windows' admin question holds this window up until it's answered.
+    try { $script:Window.Dispatcher.Invoke([Action] {}, [Windows.Threading.DispatcherPriority]::Render) } catch { Write-Verbose 'not drawn yet' }
     try {
         $proc = if ($elevate) { Start-Process -FilePath $ps -ArgumentList $argList -Verb RunAs -WindowStyle Hidden -PassThru }
                 else { Start-Process -FilePath $ps -ArgumentList $argList -WindowStyle Hidden -PassThru }
@@ -1966,6 +2271,7 @@ function Start-WorkerJob {
         $msg = if ($_.Exception.Message -match 'cancel') { 'You said No to admin, so nothing was changed.' } else { "The admin part couldn't start: $($_.Exception.Message)" }
         Write-AppLog $msg
         Set-Status $msg 'Warn'
+        Close-ProgressBox -Title 'Nothing was changed' -Text $msg -Tone 'Warn'
         return $false
     }
     $script:WorkerJob = @{ Process = $proc; Action = $Action; Status = $statusPath; Cancel = $cancelPath; Job = $jobPath; What = $What; Started = Get-Date }
@@ -1988,10 +2294,14 @@ function Watch-Worker {
     if (-not $w) { return }
     $ui = $script:UI
     $st = Read-WorkerStatus $w.Status
+    # The file is replaced a few times a second; if it couldn't be read just now, keep the last one.
+    if ($st) { $w.Last = $st } elseif ($w.Last) { $st = $w.Last }
     if ($st -and $st.State -eq 'running') {
+        $ui.BarBusy.IsIndeterminate = [bool]$st.Indeterminate
         $ui.BarBusy.Value = [double]$st.Percent
-        if ($st.Step) { Set-Status "$($st.Step)..." }
-    }
+        if ($st.Step) { Set-Status "$($st.Step)$(if ($w.Action -eq 'install' -and [int]$st.ItemPercent -ge 0 -and $st.Phase) { " ($($st.ItemPercent)%)" })..." }
+        Update-ProgressBox -St $st -Action $w.Action
+    } elseif (-not $st) { Update-ProgressBox -St $null -Action $w.Action }
     $exited = $false
     try { $exited = $w.Process.HasExited } catch { $exited = $true }
     if (-not $exited -and -not ($st -and $st.State -in 'done', 'failed')) { return }
@@ -2010,14 +2320,15 @@ function Complete-Worker {
     if (-not $Status) {
         Write-AppLog "The admin part stopped without saying how it went ($Action)."
         Set-Status 'The admin part stopped without saying how it went. The log may say more (About shows where it is).' 'Bad'
-        Start-Check; Start-History
+        Close-ProgressBox -Title 'It stopped without saying how it went' -Tone 'Bad' -Text "The log may say more: $script:LogPath"
+        Start-Check -Quiet; Start-History
         return
     }
     $results = @($Status.Results)
     if ($Status.Reboot) { $script:RestartLater = $false; if ($script:DemoMode) { $script:DemoReboot = $true } }
     if ($Status.State -eq 'failed') {
         Set-Status "Couldn't $Action`: $($Status.Message)" 'Bad'
-        [void](Show-AppMessage "That didn't work:`n`n$($Status.Message)")
+        Close-ProgressBox -Title "That didn't work" -Tone 'Bad' -Text ([string]$Status.Message)
     } else {
         switch ($Action) {
             'install' {
@@ -2026,34 +2337,45 @@ function Complete-Worker {
                 $msg = "$(Get-Plural $good.Count 'update' 'updates') installed$(if ($bad.Count) { ", $($bad.Count) failed" })."
                 if ($Status.Message) { $msg += " $($Status.Message)" }
                 if ($Status.Reboot) { $msg += ' Restart to finish.' }
-                Set-Status $msg $(if ($bad.Count) { 'Bad' } elseif ($Status.Reboot) { 'Warn' } else { 'Good' })
-                if ($bad.Count) {
-                    $lines = foreach ($b in $bad) { "$([char]0x2022)  $($b.Title)`n    $(if ($b.Code) { "$([WinUpd.Plain]::Of([int]$b.Code)) ($([WinUpd.Text]::Hex([int]$b.Code)))" } else { $b.Text })" }
-                    [void](Show-AppMessage "$msg`n`nThese didn't install:`n`n$($lines -join "`n`n")" -Title "Install - $script:AppName")
+                $tone = if ($bad.Count) { 'Bad' } elseif ($Status.Message) { 'Warn' } else { 'Good' }
+                Set-Status $msg $(if ($tone -eq 'Good' -and $Status.Reboot) { 'Warn' } else { $tone })
+                # "Done: 2 installed, restart needed", and each one's result underneath.
+                $head = "Done: $($good.Count) installed$(if ($bad.Count) { ", $($bad.Count) failed" })$(if ($Status.Message -match 'Stopped') { ', stopped when asked' })$(if ($Status.Reboot) { ', restart needed' })"
+                $lines = foreach ($x in $results) {
+                    if ($x.Ok) { "$([char]0x2713)  $($x.Title)" }
+                    else { "$([char]0x2717)  $($x.Title)`n     $(if ($x.Code) { "$([WinUpd.Plain]::Of([int]$x.Code)) ($([WinUpd.Text]::Hex([int]$x.Code)))" } else { $x.Text })" }
                 }
+                $tail = if ($Status.Reboot) { "`n`nRestart when it suits you: Restart now is in the yellow bar at the top." } else { '' }
+                Close-ProgressBox -Title $head -Tone $tone -Seconds 10 -Text "$($lines -join "`n")$tail"
             }
             { $_ -in 'hide', 'unhide' } {
                 if ($script:DemoMode) { Set-DemoAfter -Action $Action -Results $results }
                 $n = @($results | Where-Object { $_.Ok }).Count
                 Set-Status "$(Get-Plural $n 'update' 'updates') $(if ($Action -eq 'hide') { 'hidden: Windows won''t offer them now' } else { 'unhidden: Windows offers them again' })." 'Good'
+                Close-ProgressBox -Title "Done: $(Get-Plural $n 'update' 'updates') $(if ($Action -eq 'hide') { 'hidden' } else { 'unhidden' })" -Seconds 5 `
+                    -Text $(if ($Action -eq 'hide') { "Windows won't offer $(if ($n -eq 1) { 'it' } else { 'them' }) now. $(if ($n -eq 1) { 'It''s' } else { 'They''re' }) on the Hidden tab." } else { 'Windows offers them again: they are back on the Updates tab.' })
             }
             { $_ -in 'pause', 'resume' } {
                 if ($script:DemoMode) { $script:Settings.DemoPause = if ($Action -eq 'pause') { (Get-Date).ToUniversalTime().AddDays(7 * [int]$script:Settings.PauseWeeks).ToString('yyyy-MM-ddTHH:mm:ssZ') } else { '' }; Save-AppSetting }
                 Set-Status $Status.Message 'Good'
+                Close-ProgressBox -Title $(if ($Action -eq 'pause') { 'Done: updates paused' } else { 'Done: updates resumed' }) -Text ([string]$Status.Message) -Seconds 5
             }
             'uninstall' {
                 $r = @($results)[0]
                 Set-Status $r.Text $(if ($r.Ok) { 'Good' } else { 'Warn' })
-                if (-not $r.Ok) { [void](Show-AppMessage $r.Text -Title "Uninstall - $script:AppName") }
+                if ($r.Ok) { Close-ProgressBox -Title "Done: $($r.Title) uninstalled$(if ($Status.Reboot) { ', restart needed' })" -Tone $(if ($Status.Reboot) { 'Warn' } else { 'Good' }) -Text $r.Text }
+                else { Close-ProgressBox -Title "$($r.Title) wasn't removed" -Tone 'Warn' -Text $r.Text }
             }
             'repair' {
-                Set-Status "Repair finished. $($Status.Message) Check now to find updates again." $(if ($Status.Tone -eq 'Good') { 'Good' } else { 'Warn' })
-                [void](Show-AppMessage "Repair finished.`n`n$($Status.Message)`n`nClick Check now to find updates again. The old folders (ending .old-$((Get-Date).ToString('yyyyMMdd'))...) can be deleted once updates install normally." -Title "Repair - $script:AppName")
+                $ok = $Status.Tone -eq 'Good'
+                Set-Status "Repair finished. $($Status.Message) Check now to find updates again." $(if ($ok) { 'Good' } else { 'Warn' })
+                Close-ProgressBox -Title $(if ($ok) { 'Done: Windows Update repaired' } else { 'Repair finished, with problems' }) -Tone $(if ($ok) { 'Good' } else { 'Warn' }) -Seconds 0 `
+                    -Text "$($Status.Message)`n`nClick Check now to find updates again. The old folders (ending .old-$((Get-Date).ToString('yyyyMMdd'))...) can be deleted once updates install normally."
             }
         }
     }
     Update-Header
-    if ($Action -in 'install', 'hide', 'unhide', 'repair') { Start-Check }
+    if ($Action -in 'install', 'hide', 'unhide', 'repair') { Start-Check -Quiet }
     if ($Action -in 'install', 'uninstall', 'repair') { Start-History }
     Update-Lists
 }
@@ -2134,7 +2456,9 @@ try {
                    'PageHidden', 'TxtFindH', 'HintFindH', 'BtnClearH', 'TxtHiddenSum', 'BtnUnhideTicked', 'LstHidden', 'TxtEmptyHidden',
                    'PageHistory', 'TxtFindR', 'HintFindR', 'BtnClearR', 'BtnHistory', 'CmbShowR', 'ChkHideDefs', 'TxtHistorySum', 'LstHistory', 'TxtEmptyHistory',
                    'PageSettings', 'TxtPauseState', 'CmbWeeks', 'BtnPause', 'BtnResume', 'BtnRepair', 'BtnOpenWu', 'RbSystem', 'RbLight', 'RbDark', 'ChkCheckOnStart', 'BtnSave', 'TxtSaved',
-                   'PanelBusy', 'BtnStop', 'BarBusy', 'TxtAdmin', 'TxtStatus') {
+                   'PanelBusy', 'BtnStop', 'BarBusy', 'TxtAdmin', 'TxtStatus',
+                   'PanelProgress', 'BtnPgHide', 'PgBadge', 'PgGlyph', 'PgTitle', 'PgStep', 'PgBusy', 'PgName', 'PgItemPct', 'PgPhase', 'PgBarItem',
+                   'PgAllPanel', 'PgAllPct', 'PgAllText', 'PgBarAll', 'PgNote', 'PgDone', 'PgResult', 'BtnPgStop', 'BtnPgOk') {
         $ui[$n] = $window.FindName($n)
         if (-not $ui[$n]) { throw "The window has no $n." }
     }
@@ -2197,9 +2521,15 @@ try {
     $ui.BtnHideTicked.Add_Click({ Invoke-Safely { Invoke-HideRows -Rows @($script:Updates | Where-Object { $_.Ticked }) } })
     $ui.BtnTickAll.Add_Click({ foreach ($r in $script:ShownU) { $r.Ticked = $true }; Update-Buttons })
     $ui.BtnUntickAll.Add_Click({ foreach ($r in $script:ShownU) { $r.Ticked = $false }; Update-Buttons })
-    $ui.BtnStop.Add_Click({
-            if ($script:WorkerJob) { try { [IO.File]::WriteAllText($script:WorkerJob.Cancel, 'stop'); $ui.BtnStop.IsEnabled = $false; Set-Status 'Stopping after the update it''s on...' 'Warn' } catch { Write-AppLog "Couldn't ask it to stop: $($_.Exception.Message)" } }
-        })
+    $ui.BtnStop.Add_Click({ Invoke-Safely { Request-WorkerStop } })
+
+    # The progress box: Stop after this one, Hide while it works, OK on the result (which goes by itself
+    # after a few seconds when all went well).
+    $script:BoxTimer = New-Object Windows.Threading.DispatcherTimer
+    $script:BoxTimer.Add_Tick({ Invoke-Safely { Hide-ProgressBox } })
+    $ui.BtnPgStop.Add_Click({ Invoke-Safely { Request-WorkerStop } })
+    $ui.BtnPgHide.Add_Click({ Invoke-Safely { Hide-ProgressBox } })
+    $ui.BtnPgOk.Add_Click({ Invoke-Safely { Hide-ProgressBox } })
     foreach ($lst in $ui.LstUpdates, $ui.LstHidden, $ui.LstHistory) {
         $lst.AddHandler([Windows.Documents.Hyperlink]::RequestNavigateEvent, [Windows.Navigation.RequestNavigateEventHandler] {
                 param($s, $e)
@@ -2269,6 +2599,9 @@ try {
     $window.Add_PreviewKeyDown({
             param($s, $e)
             $ctrl = [Windows.Input.Keyboard]::Modifiers -eq 'Control'
+            # Esc hides the progress box (or closes its result); Enter closes the result too.
+            $boxUp = $ui.PanelProgress.Visibility -eq 'Visible'
+            if ($boxUp -and ($e.Key -eq 'Escape' -or ($e.Key -eq 'Return' -and $script:Box -and $script:Box.Mode -eq 'done'))) { $e.Handled = $true; Hide-ProgressBox; return }
             if ($e.Key -eq 'F1') { $e.Handled = $true; $ui.BtnHelp.RaiseEvent((New-Object Windows.RoutedEventArgs ([Windows.Controls.Primitives.ButtonBase]::ClickEvent))) }
             elseif ($e.Key -eq 'F5') { $e.Handled = $true; Invoke-Safely { Select-Tab 'Updates'; Start-Check } }
             elseif ($ctrl -and $e.Key -in 'D1', 'NumPad1') { $e.Handled = $true; Select-Tab 'Updates' }

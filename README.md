@@ -6,7 +6,7 @@
 
 Check, install, hide and undo Windows updates, and see what went wrong, in plain words.
 
-![Version](https://img.shields.io/badge/version-v1.00-blue) ![Platform](https://img.shields.io/badge/platform-Windows-0078D6) ![PowerShell](https://img.shields.io/badge/PowerShell-5.1-5391FE) ![Licence](https://img.shields.io/badge/licence-MIT-green) ![Last commit](https://img.shields.io/github/last-commit/jason4bury/Windows-Updates)
+![Version](https://img.shields.io/badge/version-v1.01-blue) ![Platform](https://img.shields.io/badge/platform-Windows-0078D6) ![PowerShell](https://img.shields.io/badge/PowerShell-5.1-5391FE) ![Licence](https://img.shields.io/badge/licence-MIT-green) ![Last commit](https://img.shields.io/github/last-commit/jason4bury/Windows-Updates)
 
 ## ✨ Features
 
@@ -15,7 +15,8 @@ Windows Updates is a PowerShell/WPF tool for Windows Update itself: security and
 - **The header says where you stand**: your Windows edition, version and build (such as Windows 11 Pro, 25H2, build 26100.4652), when Windows Update last checked and last installed something, whether a restart is pending and whether updates are paused.
 - **Check now** asks Windows Update what it has for this PC, in the background, so the window never freezes. Each update shows its title, KB number (a link to Microsoft's page about it), kind, classification, importance (Important, Recommended or Optional) and size. Hover over one for everything, with Microsoft's description.
 - **The colours of the Windows flag** say what kind each update is: a stripe and a label in red for security updates, green for virus definitions, yellow for drivers and optional updates, blue for the rest.
-- **Tick and install**: everything starts ticked except optional updates and optional drivers. **Install** downloads and installs them one at a time, with progress, and says how each went. **Stop after this one** stops cleanly between updates.
+- **Tick and install**: everything starts ticked except optional updates and optional drivers. **Install** downloads and installs them one at a time and says how each went. **Stop after this one** stops cleanly between updates.
+- **A progress box** in the middle of the window while anything is going (and the line at the bottom too): "Update 2 of 3", the update's name, a bar for that update with MB downloaded, and a bar for all of them. Check now, Hide, Pause, Uninstall and Repair show it too. When it's done, the box says how it went ("Done: 2 installed, restart needed") until you click OK, or goes by itself when all went well. **Hide** puts it away; the job carries on.
 - **A restart bar** when Windows needs one, with **Restart now** (asks first) and **Later**.
 - **Hide** an update so Windows stops offering it; the **Hidden** tab lists hidden ones and unhides them.
 - **History**: everything Windows Update has installed or tried to, newest first. Failed ones say why in plain words (such as "often the small System Reserved partition is full, or a VPN was connected"), with Windows' error code. Leave out the daily virus definition updates, show failed or succeeded only, and Find with Clear.
@@ -28,6 +29,10 @@ Windows Updates is a PowerShell/WPF tool for Windows Update itself: security and
 ## 🖼️ Screenshots
 
 ![Windows Updates: the Updates tab](docs/screenshots/updates.png)
+
+![The progress box while installing](docs/screenshots/progress.png)
+
+![The result in the box, with each update's result](docs/screenshots/progress-done.png)
 
 ![The History tab, dark](docs/screenshots/history-dark.png)
 
@@ -43,7 +48,7 @@ The screenshots use `-Demo`'s made-up updates.
 
 ## 📦 Installation
 
-1. Download `Windows-Updates-v1.00.zip` from the [latest release](../../releases/latest) and unzip it wherever you like to keep it.
+1. Download `Windows-Updates-v1.01.zip` from the [latest release](../../releases/latest) and unzip it wherever you like to keep it.
 2. Double-click **Windows Updates.cmd** in the unzipped folder. It makes a **Windows Updates** shortcut there and in the Start menu, and starts the tool. From then on, use the shortcut, the Start menu or a pinned taskbar button.
 
 Nothing is installed and no Windows settings are changed. The shortcut runs the script with PowerShell's execution policy bypassed for that run only.
